@@ -286,6 +286,9 @@ pub enum IntrinsicId {
     /// `linear_not_consumed` when the substituted buffer type is still linear. Appended after
     /// `SimdBitcast` so existing `IntrinsicId` wire ordinals stay unchanged.
     BufDropFromDiscard,
+    /// Saturating unsigned-by-signed byte multiply and pairwise add (`(simd<u8, N>, simd<i8, N>) ->
+    /// simd<i16, N/2>`, N in {16, 32}). Appended after `BufDropFromDiscard`.
+    SimdMaddubs,
 }
 
 pub struct Row {
@@ -573,10 +576,11 @@ priv const ROW_COMPRESS_BITS: Row = Row { id: .CompressBits, total: true, determ
 priv const ROW_EXPAND_BITS: Row = Row { id: .ExpandBits, total: true, deterministic: true, result: .Absent, args: [.AnyView, .AnyView], types: [.Uint, .Uint], ret: .Uint }
 priv const ROW_CRC32C_RAW_U64: Row = Row { id: .Crc32cRawU64, total: true, deterministic: true, result: .Absent, args: [.AnyView, .AnyView], types: [.Word { bits: 64 }, .Word { bits: 64 }], ret: .Word { bits: 64 } }
 priv const ROW_SIMD_FROM_BITMASK: Row = Row { id: .SimdFromBitmask, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.MaskBits], ret: .SimdMask }
+priv const ROW_SIMD_MADDUBS: Row = Row { id: .SimdMaddubs, total: true, deterministic: true, result: .Absent, args: [.AnyView, .AnyView], types: [.SimdAny, .SimdAny], ret: .SimdAny }
 priv const ROW_SIMD_BITCAST: Row = Row { id: .SimdBitcast, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.SimdAny], ret: .SimdAny }
 priv const ROW_BUF_DROP_FROM_DISCARD: Row = Row { id: .BufDropFromDiscard, ..ROW_BUF_DROP_FROM }
 
-pub const ROWS: [Row; 182] = [
+pub const ROWS: [Row; 183] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -617,6 +621,7 @@ pub const ROWS: [Row; 182] = [
     ROW_SIMD_FROM_BITMASK,
     ROW_SIMD_BITCAST,
     ROW_BUF_DROP_FROM_DISCARD,
+    ROW_SIMD_MADDUBS,
 ]
 
 /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
@@ -634,11 +639,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 182] = {
-    let out: [u64; 182] = [0; 182]
+priv const ROW_META: [u64; 183] = {
+    let out: [u64; 183] = [0; 183]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..182 {
+    for k in 0..183 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -668,8 +673,8 @@ priv const ROW_META: [u64; 182] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-priv const ROW_IDS: [IntrinsicId; 182] = {
-    let out: [IntrinsicId; 182] = [.SizeOf; 182]
+priv const ROW_IDS: [IntrinsicId; 183] = {
+    let out: [IntrinsicId; 183] = [.SizeOf; 183]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -764,7 +769,7 @@ pub fn row_at(id: IntrinsicId) -> Row {
         .ForkDropBox => ROW_FORK_DROP_BOX,
         .CompressBits => ROW_COMPRESS_BITS, .ExpandBits => ROW_EXPAND_BITS, .Crc32cRawU64 => ROW_CRC32C_RAW_U64,
         .SimdFromBitmask => ROW_SIMD_FROM_BITMASK,
-        .SimdBitcast => ROW_SIMD_BITCAST,
+        .SimdBitcast => ROW_SIMD_BITCAST, .SimdMaddubs => ROW_SIMD_MADDUBS,
         .BufDropFromDiscard => ROW_BUF_DROP_FROM_DISCARD,
     }
 }
@@ -881,7 +886,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "rt_root_addr" => Option.Some(IntrinsicId.RtRootAddr), "state_abi_lo" => Option.Some(IntrinsicId.StateAbiLo),
             "state_abi_hi" => Option.Some(IntrinsicId.StateAbiHi), "rt_slice_ptr" => Option.Some(IntrinsicId.RtSlicePtr),
             "wake_one_u32" => Option.Some(IntrinsicId.WakeOneU32), "wrapping_add" => Option.Some(IntrinsicId.WrappingAdd),
-            "fork_publish" => .Some(.ForkPublish), "simd_bitcast" => .Some(.SimdBitcast),
+            "fork_publish" => .Some(.ForkPublish), "simd_bitcast" => .Some(.SimdBitcast), "simd_maddubs" => .Some(.SimdMaddubs),
             "simd_sat_add" => Option.Some(IntrinsicId.SimdSatAdd), "simd_sat_sub" => Option.Some(IntrinsicId.SimdSatSub), "simd_swizzle" => Option.Some(IntrinsicId.SimdSwizzle), "wrapping_mul" => Option.Some(IntrinsicId.WrappingMul), "wrapping_sub" => Option.Some(IntrinsicId.WrappingSub),
             _ => Option.None
         },

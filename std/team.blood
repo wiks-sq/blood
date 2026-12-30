@@ -1,0 +1,249 @@
+/// A team of threads kept ready between many short parallel loops.
+///
+/// [[std.tasks.par_for_chunks_mut]] forks and joins pool tasks, about ten microseconds a loop. A
+/// program that runs hundreds of loops of a few tens of microseconds each spends its time there
+/// instead. A [[Team]]'s helpers poll for the next loop for a short while before they sleep, so a
+/// loop that follows closely starts in well under a microsecond.
+///
+/// ```
+/// let team = Team.new()
+/// scope {
+///     let helpers: Vec<Task<(), NoError>> = Vec.new()
+///     for _ in 1..width { helpers.push(fork { team.help() }) }
+///     team.for_chunks_mut(mut xs, 1024) { i, mut chunk => ... }
+///     team.close()
+///     for h in move helpers { Task.join_ok(move h) }
+/// }
+/// ```
+///
+/// A loop never waits for a helper that has not joined it: the calling thread takes chunks too, closes
+/// the loop when none are left, and waits only for the helpers still inside. With no helper at all it
+/// is a plain loop.
+///
+/// `state` holds the loop's number in bits `32..63`, [[TEAM_OPEN]] while helpers may join, and the
+/// number of helpers inside in bits `0..30`. The job words and the chunk counter change only while the
+/// loop is closed and nobody is inside, so a helper that joined by a successful exchange on `state`
+/// reads the words of that same loop.
+namespace std.tasks
+
+priv const TEAM_OPEN: u64 = 0x8000_0000
+priv const TEAM_INSIDE: u64 = 0x7fff_ffff
+priv const TEAM_LOOP: u64 = 0x1_0000_0000
+/// How long an idle helper polls before it sleeps.
+priv const TEAM_POLL_NS: u64 = 200_000
+
+/// See the file comment.
+pub struct Team {
+    priv state: std.sync.CachePadded<std.sync.Atomic<u64>>
+    priv next: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// Bumped to wake sleeping helpers.
+    priv wake: std.sync.CachePadded<std.sync.Atomic<u32>>
+    priv sleepers: std.sync.Atomic<u32>
+    priv closed: std.sync.Atomic<bool>
+    /// Held by the thread running a loop; any other caller runs its loop alone.
+    priv busy: std.sync.Atomic<bool>
+    priv trap: std.sync.Atomic<u32>
+    priv code: std.sync.Atomic<u64>
+    priv env: std.sync.Atomic<u64>
+    priv pay: std.sync.Atomic<u64>
+}
+
+pub fn Team.new() -> Team {
+    Team {
+        state: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        next: std.sync.CachePadded.new(std.sync.Atomic.new(0u64)),
+        wake: std.sync.CachePadded.new(std.sync.Atomic.new(0u32)),
+        sleepers: std.sync.Atomic.new(0u32),
+        closed: std.sync.Atomic.new(false),
+        busy: std.sync.Atomic.new(false),
+        trap: std.sync.Atomic.new(0u32),
+        code: std.sync.Atomic.new(0u64),
+        env: std.sync.Atomic.new(0u64),
+        pay: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// Joins loops of `t` as they open, until [[Team.close]].
+@overflow(wrap)
+pub fn Team.help(t: Team) {
+    let seen: u64 = 0
+    loop {
+        let s = team_await(t, seen)
+        if s == 0 { return }
+        let (_, joined) = t.state.value.compare_exchange(s, s + 1, .AcqRel, .Relaxed)
+        // Another helper moved the count, or the loop closed: look again.
+        if !joined { continue }
+        seen = s >> 32
+        let code = std.rt.team_run((t.code.load(.Relaxed), t.env.load(.Relaxed), t.pay.load(.Relaxed)))
+        if code != 0 { let _ = t.trap.compare_exchange(0, code.to_u32(), .Relaxed, .Relaxed) }
+        let _ = t.state.value.fetch_sub(1, .Release)
+    }
+}
+
+/// Waits for an open loop other than number `seen` and returns its state, or 0 once `t` is closed.
+@overflow(wrap)
+priv fn team_await(t: Team, seen: u64) -> u64 {
+    let since: u64 = 0
+    let polls: u64 = 0
+    loop {
+        let s = t.state.value.load(.Acquire)
+        if (s & TEAM_OPEN) != 0 && s >> 32 != seen { return s }
+        if t.closed.load(.Acquire) { return 0 }
+        polls += 1
+        if polls & 63 != 0 {
+            std.rt.spin_loop_hint()
+            continue
+        }
+        let now = std.rt.monotonic_ns()
+        if since == 0 { since = now }
+        if now - since < TEAM_POLL_NS && std.perf.steps() == 0 { continue }
+        // Announce the sleep first, then look once more: the opener publishes `state` first and looks
+        // at `sleepers` after, so at least one of the two sees the other.
+        let _ = t.sleepers.fetch_add(1, .SeqCst)
+        let word = t.wake.value.load(.SeqCst)
+        let again = t.state.value.load(.SeqCst)
+        if !((again & TEAM_OPEN) != 0 && again >> 32 != seen) && !t.closed.load(.SeqCst) {
+            std.rt.park_point(std.rt.team_word_addr(t.wake.value), word, .None)
+        }
+        let _ = t.sleepers.fetch_sub(1, .SeqCst)
+        since = 0
+    }
+}
+
+priv fn team_wake(t: Team) {
+    if t.sleepers.load(.SeqCst) == 0 { return }
+    let _ = t.wake.value.fetch_add(1, .SeqCst)
+    std.rt.wake_all_u32(std.rt.team_word_addr(t.wake.value))
+}
+
+/// Lets every helper return from [[Team.help]]. Call it before the scope that forked them ends.
+pub fn Team.close(t: Team) {
+    t.closed.store(true, .SeqCst)
+    let _ = t.wake.value.fetch_add(1, .SeqCst)
+    std.rt.wake_all_u32(std.rt.team_word_addr(t.wake.value))
+}
+
+/// Splits `items` into disjoint chunks of `chunk_len` elements (the last may be shorter) and runs
+/// `f(chunk_idx, mut chunk)` on each, on this thread and every helper that joins in time. Inside a
+/// running loop of the same team it runs on this thread alone. A trap in `f` is raised again here
+/// once every helper has left.
+/// Traps `requires_violation` when `chunk_len == 0`; does nothing when `items` is empty.
+@overflow(wrap)
+pub fn Team.for_chunks_mut<T: std.Portable>(t: Team, mut items: [T], chunk_len: u64, f: |u64, mut [T]| -> () from {}) {
+    par_check_chunk_len(chunk_len > 0)
+    let n = items.len()
+    if n == 0 { return }
+    let chunks = (n - 1) / chunk_len + 1
+    if chunks == 1 || t.busy.swap(true, .Acquire) {
+        for i in 0..chunks {
+            let lo = i * chunk_len
+            f(i, mut items[lo..lo + std.num.min(chunk_len, n - lo)])
+        }
+        return
+    }
+    let whole = std.rt.SlicePin<T> { slice: items }
+    let whole_addr = std.rt.slice_pin_addr<T>(whole)
+    let next_addr = std.rt.team_count_addr(t.next.value)
+    t.next.value.store(0, .Relaxed)
+    let parts = std.rt.rt_job_parts_fn(|| -> () {
+        loop {
+            let i = std.rt.atomic_fetch_add_at<u64>(next_addr, 1, .Relaxed)
+            if i >= chunks { break }
+            let lo = i * chunk_len
+            let base: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+            let sub = std.rt.SlicePin<T> { slice: base[lo..lo + std.num.min(chunk_len, n - lo)] }
+            let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+            f(i, mut chunk)
+        }
+    })
+    team_run_loop(t, parts)
+    let _ = whole.slice.len
+}
+
+/// Fills a matrix of `width` columns, `tile` columns at a time, from results that come out column by
+/// column. `f(tile_idx, mut part)` writes column `i` of its tile to `part[i * stride..]`, one value
+/// per row of `items`; every tile is then turned into place while it is still in the cache.
+///
+/// `scratch` holds `tile * stride` values for each thread that takes part, and limits how many do.
+/// `part` keeps what the previous tile left in it. The last tile may be narrower.
+/// Traps `requires_violation` unless `items` is whole rows, `stride` covers them, and `scratch` has
+/// room for one thread.
+@overflow(wrap)
+pub fn Team.for_tiles_mut<T: std.Portable + std.Copy>(t: Team, mut items: [T], width: u64, tile: u64, mut scratch: [T], stride: u64, f: |u64, mut [T]| -> () from {}) {
+    par_check_chunk_len(width > 0 && tile > 0 && items.len() % width == 0)
+    let rows = items.len() / width
+    if rows == 0 { return }
+    let size = tile * stride
+    par_check_chunk_len(stride >= rows && size / tile == stride && scratch.len() >= size)
+    let tiles = (width - 1) / tile + 1
+    let seats = scratch.len() / size
+    let whole = std.rt.SlicePin<T> { slice: items }
+    let whole_addr = std.rt.slice_pin_addr<T>(whole)
+    let desk = std.rt.SlicePin<T> { slice: scratch }
+    let desk_addr = std.rt.slice_pin_addr<T>(desk)
+    let next = std.sync.Atomic.new(0u64)
+    let next_addr = std.rt.team_count_addr(next)
+    let taken = std.sync.Atomic.new(0u64)
+    let taken_addr = std.rt.team_count_addr(taken)
+    let parts = std.rt.rt_job_parts_fn(|| -> () {
+        // A thread joins a loop at most once, so a seat is its own for the whole loop.
+        let seat = std.rt.atomic_fetch_add_at<u64>(taken_addr, 1, .Relaxed)
+        if seat >= seats { return }
+        let all: [T] = std.rt.cell_load_at<[T]>(desk_addr)
+        let own = std.rt.SlicePin<T> { slice: all[seat * size..(seat + 1) * size] }
+        loop {
+            let i = std.rt.atomic_fetch_add_at<u64>(next_addr, 1, .Relaxed)
+            if i >= tiles { break }
+            let desk_part: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(own))
+            f(i, mut desk_part)
+            let part: [T] = std.rt.cell_load_at<[T]>(std.rt.slice_pin_addr<T>(own))
+            let lo = i * tile
+            let cols = std.num.min(tile, width - lo)
+            let base: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+            for r in 0..rows {
+                // No other tile touches these columns.
+                let sub = std.rt.SlicePin<T> { slice: base[r * width + lo..r * width + lo + cols] }
+                let line: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+                for c in 0..cols { line[c] = part[c * stride + r] }
+            }
+        }
+    })
+    if t.busy.swap(true, .Acquire) {
+        let code = std.rt.team_run(parts)
+        if code != 0 { std.rt.team_trap(code.to_u32()) }
+    } else {
+        team_run_loop(t, parts)
+    }
+    let _ = next.load(.Relaxed)
+    let _ = whole.slice.len
+    let _ = desk.slice.len
+    let _ = taken.load(.Relaxed)
+}
+
+/// Runs one job packet on this thread and every helper that joins. The caller holds `busy`, which
+/// this gives back.
+@overflow(wrap)
+priv fn team_run_loop(t: Team, parts: (u64, u64, u64)) {
+    t.code.store(parts.0, .Relaxed)
+    t.env.store(parts.1, .Relaxed)
+    t.pay.store(parts.2, .Relaxed)
+    // Closed with nobody inside, so this is the only writer.
+    let open = (t.state.value.load(.Relaxed) & ~(TEAM_LOOP - 1)) + TEAM_LOOP
+    // Number 0 is what a new helper has seen.
+    if open == 0 { open = TEAM_LOOP }
+    t.state.value.store(open | TEAM_OPEN, .SeqCst)
+    team_wake(t)
+    let code = std.rt.team_run(parts).to_u32()
+    let _ = t.state.value.fetch_and(~TEAM_OPEN, .AcqRel)
+    let polls: u64 = 0
+    while (t.state.value.load(.Acquire) & TEAM_INSIDE) != 0 {
+        std.rt.spin_loop_hint()
+        polls += 1
+        // A helper that lost its processor needs a chance to finish.
+        if polls & 0xfff == 0 { std.rt.team_yield() }
+    }
+    let theirs = t.trap.swap(0, .Relaxed)
+    t.busy.store(false, .Release)
+    if code != 0 { std.rt.team_trap(code) }
+    if theirs != 0 { std.rt.team_trap(theirs) }
+}

@@ -71,7 +71,7 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | blood.intrinsics.IntrinsicId.SimdSdot | blood.intrinsics.IntrinsicId.SimdMadd
         | blood.intrinsics.IntrinsicId.SimdWidenU8 | blood.intrinsics.IntrinsicId.SimdWidenI8
         | blood.intrinsics.IntrinsicId.SimdUsdot | blood.intrinsics.IntrinsicId.SimdCompress
-        | .SimdFromBitmask | .SimdBitcast => IntrFamily.Simd
+        | .SimdFromBitmask | .SimdBitcast | .SimdMaddubs => IntrFamily.Simd
         blood.intrinsics.IntrinsicId.CellLoadAt | blood.intrinsics.IntrinsicId.CellStoreAt
         | blood.intrinsics.IntrinsicId.ParkU32 | blood.intrinsics.IntrinsicId.RtAlloc
         | blood.intrinsics.IntrinsicId.RtAtomicAddI64 | blood.intrinsics.IntrinsicId.RtAtomicLoadU64
@@ -648,6 +648,9 @@ priv fn write_simd_intrinsic(env: WriteEnv, g: Cfg, dst: u32, row: blood.intrins
         }
         blood.intrinsics.IntrinsicId.SimdMadd => {
             compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.Madd, args: [write_arg(args[0])?, write_arg(args[1])?], place: Option.None, bounds: compiler.Bounds.Proved }
+        }
+        .SimdMaddubs => {
+            compiler.BirOp.LaneOp { dst: .Some(dst), ty: dt, kind: .Maddubs, args: [write_arg(args[0])?, write_arg(args[1])?], place: .None, bounds: .Proved }
         }
         blood.intrinsics.IntrinsicId.SimdWidenU8 => {
             compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.WidenU8, args: [write_arg(args[0])?], place: Option.None, bounds: compiler.Bounds.Proved }

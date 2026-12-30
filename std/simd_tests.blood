@@ -2823,3 +2823,41 @@ test "u32x16 and u64x8 AVX-512 v4 kernels match baseline" {
         }
     }
 }
+
+priv fn ref_maddubs_lane(a0: u8, a1: u8, b0: i8, b1: i8) -> i16 {
+    let sum = a0.to_i32() * b0.to_i32() + a1.to_i32() * b1.to_i32()
+    let top = if sum > 32767 { 32767 } else { sum }
+    (if top < -32768 { -32768 } else { top }).to_i16()
+}
+
+test "maddubs pairs unsigned with signed bytes and saturates" (seed: u64) {
+    assert std.simd.u8x32.splat(255).maddubs(std.simd.i8x32.splat(127)).to_array() == [32767i16; 16]
+    assert std.simd.u8x32.splat(255).maddubs(std.simd.i8x32.splat(-128)).to_array() == [-32768i16; 16]
+    assert std.simd.u8x16.splat(255).maddubs(std.simd.i8x16.splat(127)).to_array() == [32767i16; 8]
+    assert std.simd.u8x16.splat(128).maddubs(std.simd.i8x16.splat(-128)).to_array() == [-32768i16; 8]
+    let rng = std.rand.seeded(seed)
+    for _ in 0..32 {
+        let a: [u8; 32] = [0; 32]
+        let b: [i8; 32] = [0; 32]
+        for i in 0..32 {
+            a[i] = rng.range_u64(0, 256).to_u8()
+            b[i] = (rng.range_u64(0, 256).to_i64() - 128).to_i8()
+        }
+        let wide = std.simd.u8x32.from_array(a).maddubs(std.simd.i8x32.from_array(b))
+        let half = std.simd.u8x16.load_slice(a, 8).maddubs(std.simd.i8x16.load_slice(b, 8))
+        for k in 0..16 { assert wide.lane(k) == ref_maddubs_lane(a[2 * k], a[2 * k + 1], b[2 * k], b[2 * k + 1]) }
+        for k in 0..8 { assert half.lane(k) == ref_maddubs_lane(a[8 + 2 * k], a[9 + 2 * k], b[8 + 2 * k], b[9 + 2 * k]) }
+    }
+}
+
+test "u32 lanes reinterpret as little-endian bytes and halves" {
+    let v = std.simd.u32x8.splat(0x80ff_0201)
+    let bytes = std.simd.u8x32.from_u32_bits(v).to_array()
+    let signed = std.simd.i8x32.from_u32_bits(v).to_array()
+    let halves = std.simd.i16x16.from_u32_bits(v).to_array()
+    for k in 0..8 {
+        assert bytes[4 * k] == 1 && bytes[4 * k + 1] == 2 && bytes[4 * k + 2] == 255 && bytes[4 * k + 3] == 128
+        assert signed[4 * k] == 1 && signed[4 * k + 1] == 2 && signed[4 * k + 2] == -1 && signed[4 * k + 3] == -128
+        assert halves[2 * k] == 0x0201 && halves[2 * k + 1] == -32513
+    }
+}

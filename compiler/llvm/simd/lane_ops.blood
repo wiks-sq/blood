@@ -524,6 +524,60 @@ priv fn emit_lane_madd(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Opt
     bind_lane_vec(mut out, fe, d, ctx.vt, "%lmadd_r_$n", ctx.al)
 }
 
+/// Widest x86 `pmaddubsw` intrinsic and its `i16` output lane count for `out_w` pairwise sums.
+priv fn lane_maddubs_intr(isa: SimdIsa, out_w: u64) -> Option<(str, u64)> {
+    match isa {
+        .X86Ssse3 => .Some(("llvm.x86.ssse3.pmadd.ub.sw.128", 8))
+        .X86Avx2 | .X86Avx512Bw => if out_w == 16 { .Some(("llvm.x86.avx2.pmadd.ub.sw", 16)) } else { .Some(("llvm.x86.ssse3.pmadd.ub.sw.128", 8)) }
+        .Generic | .Neon | .NeonCrypto | .WasmSimd128 => .None
+    }
+}
+
+/// Lowers `LaneOpKind.Maddubs`. A `u8 * i8` product always fits `i16`, so without `pmaddubsw` the
+/// result is one saturating add of the even and odd products.
+priv fn emit_lane_maddubs(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Option<u32>, args: Vec<u32>) fails { BodyGap } {
+    let .Some(d) = dst else { fail BodyGap { reason: "lane maddubs missing dst" } }
+    let w = ctx.w
+    if !(w == 8 || w == 16) || ctx.parts.lane_text != "i16" { fail BodyGap { reason: "lane maddubs result shape" } }
+    let in_w = w * 2
+    let .Some(ap) = lane_emit_parts(ctx.m, body_reg_ty(ctx.c, args[0])) else { fail BodyGap { reason: "lane maddubs operand type" } }
+    let .Some(bp) = lane_emit_parts(ctx.m, body_reg_ty(ctx.c, args[1])) else { fail BodyGap { reason: "lane maddubs operand type" } }
+    if ap.width.to_u64() != in_w || bp.width.to_u64() != in_w || !(ap.scalar is .U8) || !(bp.scalar is .I8) || ap.bool_lane || bp.bool_lane {
+        fail BodyGap { reason: "lane maddubs shape" }
+    }
+    let in_vt = lane_ty_text("<", ">", "i8", in_w.to_u32())
+    let av = load_lane_value(mut out, mut fe, ctx.c.f, args[0], in_vt, lane_align(ap.align))
+    let bv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], in_vt, lane_align(bp.align))
+    let n = fresh_tmp(mut fe)
+    match lane_maddubs_intr(fn_simd_isa(ctx.c.simd_isa, ctx.c.simd_features), w) {
+        .Some((intr, 8)) if w == 16 => {
+            let lo = lane_range_mask(0, 16)
+            let hi = lane_range_mask(16, 16)
+            for (tag, v) in [("a", av), ("b", bv)] {
+                emit_ir3(mut out, fe, "  %lmub_${tag}l_~n = shufflevector ~0 ~1, <32 x i8> poison, <16 x i32> ~2\n", n, in_vt, v, lo)
+                emit_ir3(mut out, fe, "  %lmub_${tag}h_~n = shufflevector ~0 ~1, <32 x i8> poison, <16 x i32> ~2\n", n, in_vt, v, hi)
+            }
+            emit_ir1(mut out, fe, "  %lmub_l_~n = call <8 x i16> @~0(<16 x i8> %lmub_al_~n, <16 x i8> %lmub_bl_~n)\n", n, intr)
+            emit_ir1(mut out, fe, "  %lmub_h_~n = call <8 x i16> @~0(<16 x i8> %lmub_ah_~n, <16 x i8> %lmub_bh_~n)\n", n, intr)
+            emit_ir1(mut out, fe, "  %lmub_r_~n = shufflevector <8 x i16> %lmub_l_~n, <8 x i16> %lmub_h_~n, <16 x i32> ~0\n", n, lane_range_mask(0, 16))
+        }
+        .Some((intr, _)) => {
+            emit_ir4(mut out, fe, "  %lmub_r_~n = call <${w} x i16> @~0(~1 ~2, ~1 ~3)\n", n, intr, in_vt, av, bv)
+        }
+        .None => {
+            let wide_vt = "<${in_w} x i16>"
+            let out_vt = "<${w} x i16>"
+            emit_ir3(mut out, fe, "  %lmub_a_~n = zext ~0 ~1 to ~2\n", n, in_vt, av, wide_vt)
+            emit_ir3(mut out, fe, "  %lmub_b_~n = sext ~0 ~1 to ~2\n", n, in_vt, bv, wide_vt)
+            emit_ir1(mut out, fe, "  %lmub_m_~n = mul ~0 %lmub_a_~n, %lmub_b_~n\n", n, wide_vt)
+            emit_ir3(mut out, fe, "  %lmub_e_~n = shufflevector ~0 %lmub_m_~n, ~0 poison, ~1 ~2\n", n, wide_vt, "<${w} x i32>", lane_stride_mask(0, 2, w))
+            emit_ir3(mut out, fe, "  %lmub_o_~n = shufflevector ~0 %lmub_m_~n, ~0 poison, ~1 ~2\n", n, wide_vt, "<${w} x i32>", lane_stride_mask(1, 2, w))
+            emit_ir1(mut out, fe, "  %lmub_r_~n = call ~0 @llvm.sadd.sat.v${w}i16(~0 %lmub_e_~n, ~0 %lmub_o_~n)\n", n, out_vt)
+        }
+    }
+    bind_lane_vec(mut out, fe, d, ctx.vt, "%lmub_r_$n", ctx.al)
+}
+
 priv fn emit_lane_widen(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, kind: LaneOpKind, dst: Option<u32>, args: Vec<u32>) fails { BodyGap } {
     let Option.Some(d) = dst else { fail BodyGap { reason: "lane widen missing dst" } }
     let Option.Some(ap) = lane_emit_parts(ctx.m, body_reg_ty(ctx.c, args[0])) else { fail BodyGap { reason: "lane widen operand type" } }
@@ -895,6 +949,7 @@ pub fn emit_lane_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
         LaneOpKind.UsDot => emit_lane_usdot(mut out, mut fe, ctx, dst, args)?
         LaneOpKind.Compress => emit_lane_compress(mut out, mut fe, ctx, dst, args)?
         LaneOpKind.FromBitmask => emit_lane_from_bitmask(mut out, mut fe, ctx, dst, args)?
+        LaneOpKind.Maddubs => emit_lane_maddubs(mut out, mut fe, ctx, dst, args)?
         LaneOpKind.Bitcast => emit_lane_bitcast(mut out, mut fe, ctx, dst, args)?
     }
 }
@@ -954,6 +1009,12 @@ priv fn push_lane_op_decls(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotpr
         }
         .Madd => if lane_madd_intr(isa, w) is .Some((intr, out_w)) {
             push_madd_decl(mut set, intr, out_w)
+        }
+        .Maddubs => if lane_maddubs_intr(isa, w) is .Some((intr, out_w)) {
+            let in_w = out_w * 2
+            set.push(c_decl(intr, "declare <$out_w x i16> @$intr(<$in_w x i8>, <$in_w x i8>) nounwind readnone"))
+        } else {
+            set.push(c_decl("llvm.sadd.sat.v${w}i16", "declare <$w x i16> @llvm.sadd.sat.v${w}i16(<$w x i16>, <$w x i16>) nounwind readnone"))
         }
         .Alignr => if alignr_pshufb_intr(isa, parts) is .Some(intr) {
             push_swizzle128_decl(mut set, intr)

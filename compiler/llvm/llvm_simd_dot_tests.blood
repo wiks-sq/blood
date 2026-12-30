@@ -66,6 +66,36 @@ priv fn madd_wire(width: u32, target: str, sym_id: u64) -> BirWire {
     ], [0u32, 0u32], 1u32, target, sym_id)
 }
 
+priv fn maddubs_wire(width: u32, target: str, sym_id: u64) -> BirWire {
+    simd_lane_leaf_wire(.Maddubs, [
+        BirTypeNode.Simd { lane: BirScalar.U8, width: width * 2 },
+        BirTypeNode.Simd { lane: BirScalar.I8, width: width * 2 },
+        BirTypeNode.Simd { lane: BirScalar.I16, width },
+    ], [0, 1], 2, target, sym_id)
+}
+
+test "maddubs uses pmaddubsw on x86 and one exact saturating add elsewhere" {
+    for width in [8u32, 16] {
+        let id = 0x8d00 + width.to_u64()
+        let x86 = "x86_64-unknown-linux-gnu"
+        let generic = ir_probe_unit(maddubs_wire(width, x86, id), [])?
+        generic.simd_isa = .Generic
+        let ir = emit_fn_unit(generic)?
+        assert std.text.count(ir, "call <$width x i16> @llvm.sadd.sat.v${width}i16(") == 1
+        assert ir.contains("declare <$width x i16> @llvm.sadd.sat.v${width}i16(") && !ir.contains("pmadd")
+        assert !ir.contains("extractelement") && !ir.contains("insertelement")
+        let ssse3 = ir_probe_unit(maddubs_wire(width, x86, id + 1), [])?
+        ssse3.simd_isa = .X86Ssse3
+        let irs = emit_fn_unit(ssse3)?
+        assert std.text.count(irs, "call <8 x i16> @llvm.x86.ssse3.pmadd.ub.sw.128(") == (width / 8).to_u64()
+        let avx2 = ir_probe_unit(maddubs_wire(width, x86, id + 2), [])?
+        avx2.simd_isa = .X86Avx2
+        let ira = emit_fn_unit(avx2)?
+        let want = if width == 16 { "call <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(" } else { "call <8 x i16> @llvm.x86.ssse3.pmadd.ub.sw.128(" }
+        assert std.text.count(ira, want) == 1 && !ira.contains("sadd.sat")
+    }
+}
+
 priv fn widen_wire(signed: bool, target: str, sym_id: u64) -> BirWire {
     let lane: BirScalar = if signed { BirScalar.I8 } else { BirScalar.U8 }
     let kind: LaneOpKind = if signed { LaneOpKind.WidenI8 } else { LaneOpKind.WidenU8 }
@@ -287,6 +317,15 @@ test "clang-23 x86-64-v3, arm64 dotprod/portable, and wasm32 codegen for dot/mad
         let u_madd16_x = ir_probe_unit(madd_wire(8u32, "x86_64-unknown-linux-gnu", 0x8c04u64), [])?; u_madd16_x.simd_isa = SimdIsa.X86Avx2
         let a_madd16_x = dot_compile_asm(cc, "dot_madd16_x64", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], emit_fn_unit(u_madd16_x)?)?
         assert a_madd16_x.contains("vpmaddwd") && !a_madd16_x.contains("rsp")
+        let u_mub_x = ir_probe_unit(maddubs_wire(16, "x86_64-unknown-linux-gnu", 0x8c41), [])?; u_mub_x.simd_isa = .X86Avx2
+        let a_mub_x = dot_compile_asm(cc, "dot_mub_x64", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], emit_fn_unit(u_mub_x)?)?
+        assert std.text.count(a_mub_x, "vpmaddubsw") == 1 && !a_mub_x.contains("rsp")
+        let u_mub_v2 = ir_probe_unit(maddubs_wire(16, "x86_64-unknown-linux-gnu", 0x8c42), [])?; u_mub_v2.simd_isa = .X86Ssse3
+        let a_mub_v2 = dot_compile_asm(cc, "dot_mub_v2", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v2"], emit_fn_unit(u_mub_v2)?)?
+        assert std.text.count(a_mub_v2, "pmaddubsw") == 2 && !a_mub_v2.contains("rsp")
+        let u_mub_arm = ir_probe_unit(maddubs_wire(8, "aarch64-unknown-linux-gnu", 0x8c43), [])?; u_mub_arm.simd_isa = .Neon
+        let a_mub_arm = dot_compile_asm(cc, "dot_mub_arm", "aarch64-unknown-linux-gnu", ["-O3", "-march=armv8-a"], emit_fn_unit(u_mub_arm)?)?
+        assert a_mub_arm.contains("sqadd") && !a_mub_arm.contains("[sp")
         let u_wu_x = ir_probe_unit(widen_wire(false, "x86_64-unknown-linux-gnu", 0x8c05u64), [])?; u_wu_x.simd_isa = SimdIsa.X86Avx2
         let a_wu_x = dot_compile_asm(cc, "dot_wu_x64", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], emit_fn_unit(u_wu_x)?)?
         assert a_wu_x.contains("vpmovzxbw") && !a_wu_x.contains("rsp")

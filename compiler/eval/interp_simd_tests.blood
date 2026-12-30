@@ -116,6 +116,14 @@ test "BIR VM eval_lane_op covers UDot, SDot, Madd (8 and 16), WidenU8, and Widen
     let want16: [u64; 8] = [5, 25, 61, 113, 181, 265, 365, 481]
     for k in 0..8 { assert eval_bits(m16[k])? == want16[k] }
 
+    // Maddubs: lanes 0..2 saturate high, low, and stay exact.
+    let mu = heap_put(mut h, Cell.Record { fields: [Val.Bits { bits: if i < 4 { 255 } else { i } } for i in 0..16] })
+    let ms = heap_put(mut h, Cell.Record { fields: [Val.Bits { bits: if i < 2 { 0x7f } else if i < 4 { 0x80 } else { 0xff } } for i in 0..16] })
+    let fmu = place_test_frame(move [mu, ms, Val.Unit], move [])
+    eval_lane_op(m.clone(), .Some(2), 11, .Maddubs, [0, 1], .None, .Proved, mut fmu, mut h, mut clk)?
+    let mub = lane_fields(eval_reg(fmu, 2)?, 8, h)?
+    assert eval_bits(mub[0])? == 0x7fff && eval_bits(mub[1])? == 0x8000 && eval_bits(mub[2])? == 0xfff7
+
     let useq = heap_put(mut h, Cell.Record { fields: [Val.Bits { bits: 0 }, Val.Bits { bits: 1 }, Val.Bits { bits: 127 }, Val.Bits { bits: 128 }, Val.Bits { bits: 254 }, Val.Bits { bits: 255 }, Val.Bits { bits: 10 }, Val.Bits { bits: 20 }, Val.Bits { bits: 30 }, Val.Bits { bits: 40 }, Val.Bits { bits: 50 }, Val.Bits { bits: 60 }, Val.Bits { bits: 70 }, Val.Bits { bits: 80 }, Val.Bits { bits: 90 }, Val.Bits { bits: 100 }] })
     let fwu = place_test_frame(move [useq, Val.Unit], move [])
     eval_lane_op(m.clone(), Option.Some(1), 12, compiler.LaneOpKind.WidenU8, [0], Option.None, compiler.Bounds.Proved, mut fwu, mut h, mut clk)?
@@ -250,6 +258,7 @@ test "eval_lane_op rejects truncated args and float sat/popcount with Gap instea
         (compiler.LaneOpKind.WidenU8, 10u32), (compiler.LaneOpKind.WidenI8, 10u32),
         (compiler.LaneOpKind.UsDot, 9u32), (compiler.LaneOpKind.Compress, 2u32),
         (compiler.LaneOpKind.FromBitmask, 5u32), (compiler.LaneOpKind.Bitcast, 2u32),
+        (compiler.LaneOpKind.Maddubs, 10u32),
     ]
     for (k, ty) in cases {
         let p = Option.Some(interp_root(0))

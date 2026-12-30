@@ -497,6 +497,29 @@ priv fn eval_lane_op(m: compiler.BirModule, dst: Option<u32>, ty: u32, kind: com
             }
             eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
         }
+        compiler.LaneOpKind.Maddubs => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane maddubs missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "lane maddubs expects int vector" } }
+            if !(scalar is compiler.BirScalar.I16) || !(width == 8 || width == 16) { fail Gap { what: "lane maddubs expects simd<i16, 8|16>" } }
+            let in_w = width * 2
+            let ar = lane_arg(args, 0, "lane maddubs")?; let br = lane_arg(args, 1, "lane maddubs")?
+            let av = eval_reg(f, ar)?; let bv = eval_reg(f, br)?
+            lane_reserve_check(clk, f, width)?
+            let af = lane_fields(av, in_w, h)?
+            let bf = lane_fields(bv, in_w, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for k in 0..width {
+                let sum: i64 = 0
+                for j in 0..2 {
+                    let a = (eval_bits(af[k * 2 + j])? & 0xff).to_i64()
+                    sum = sum + a * scalar_sext(eval_bits(bf[k * 2 + j])? & 0xff, 8)
+                }
+                let sat: i64 = if sum > 32767 { 32767 } else if sum < -32768 { -32768 } else { sum }
+                out.push(Val.Bits { bits: sat.to_u64() & 0xffffu64 })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
         compiler.LaneOpKind.Madd => {
             let Option.Some(d) = dst else { fail Gap { what: "lane madd missing dst" } }
             let di = eval_at(f, d)?

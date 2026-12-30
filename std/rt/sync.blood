@@ -1502,6 +1502,21 @@ priv fn rt_try_run(parts: (u64, u64, u64)) -> u8 {
     trap
 }
 
+/// [[rt_try_run]] for [[std.tasks.Team]]: runs a job packet and returns its trap kind, 0 for none.
+@inline
+pub fn team_run(parts: (u64, u64, u64)) -> u8 { rt_try_run(parts) }
+
+/// Raises the trap kind a [[std.tasks.Team]] loop recorded.
+@cold
+@overflow(trap)
+pub fn team_trap(kind: u32) { rt_trap(kind.to_u8(), 0) }
+
+/// Gives up the rest of this time slice.
+pub fn team_yield() { pool_yield() }
+
+pub fn team_word_addr(c: std.sync.Atomic<u32>) -> u64 = @intrinsic("atomic_addr");
+pub fn team_count_addr(c: std.sync.Atomic<u64>) -> u64 = @intrinsic("atomic_addr");
+
 /// Frees `addr`, catching any guarded-vault `rt_guard_free` trap under native `RtMode.Library`
 /// and returning its 1-based trap kind (`0` on success or host-allocator free).
 @inline

@@ -307,6 +307,14 @@ pub fn sn_intrinsic_types(intrinsic: Option<str>, params: Vec<blood.SigParam>, r
             }
             if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_madd\") requires `(simd<i16, 8|16>, simd<i16, 8|16>) -> simd<i32, 4|8>`") }
         }
+        if id is .SimdMaddubs {
+            let ok = match sn_simd_shape(types, ret) {
+                .Some((true, 16, w)) if w == 8 || w == 16 =>
+                    params.len() == 2 && sn_simd_exact(types, params[0].ty, false, 8, w * 2) && sn_simd_exact(types, params[1].ty, true, 8, w * 2)
+                _ => false
+            }
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_maddubs\") requires `(simd<u8, 16|32>, simd<i8, 16|32>) -> simd<i16, 8|16>`") }
+        }
         if id is blood.intrinsics.IntrinsicId.SimdWidenU8 || id is blood.intrinsics.IntrinsicId.SimdWidenI8 {
             let signed = id is blood.intrinsics.IntrinsicId.SimdWidenI8
             let ok = match sn_simd_shape(types, ret) {

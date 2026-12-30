@@ -277,6 +277,7 @@ test "pure lane ops accept Proved and Checked unchanged and reject IndexMax" {
         compiler.LaneOpKind.UDot,
         compiler.LaneOpKind.SDot,
         compiler.LaneOpKind.Madd,
+        compiler.LaneOpKind.Maddubs,
         compiler.LaneOpKind.WidenU8,
         compiler.LaneOpKind.WidenI8,
     ]
@@ -397,6 +398,7 @@ test "pure lane ops flag IndexMax and skip Proved in note_inst_flags and CFG gat
         compiler.LaneOpKind.UDot,
         compiler.LaneOpKind.SDot,
         compiler.LaneOpKind.Madd,
+        compiler.LaneOpKind.Maddubs,
         compiler.LaneOpKind.WidenU8,
         compiler.LaneOpKind.WidenI8,
     ]

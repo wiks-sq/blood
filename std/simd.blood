@@ -288,6 +288,22 @@ pub fn std.simd.u8x16.udot(acc: simd<u32, 4>, a: simd<u8, 16>, b: simd<u8, 16>) 
 /// 2^32 when added to `acc`). Uses x86-64 `vpdpbusd` when `avx512f`, `avx512vnni`, and `avx512vl`
 /// are enabled, else exact widening multiply-add.
 pub fn std.simd.u8x16.usdot(acc: simd<i32, 4>, a: simd<u8, 16>, b: simd<i8, 16>) -> simd<i32, 4> = @intrinsic("simd_usdot");
+/// Adjacent `u8 * i8` products added in pairs with signed saturation: lane `k` is
+/// `a[2 * k] * b[2 * k] + a[2 * k + 1] * b[2 * k + 1]` clamped to `i16`, lowering to `VPMADDUBSW` on
+/// x86 with SSSE3 or AVX2 and to exact widening multiplies plus one saturating add elsewhere.
+pub fn std.simd.u8x16.maddubs(a: simd<u8, 16>, b: simd<i8, 16>) -> simd<i16, 8> = @intrinsic("simd_maddubs");
+/// Reinterprets the little-endian bytes of `v`; no instruction is emitted.
+pub fn std.simd.u8x16.from_u32_bits(v: simd<u32, 4>) -> simd<u8, 16> = @intrinsic("simd_bitcast");
+/// Reinterprets the little-endian bytes of `v`; no instruction is emitted.
+pub fn std.simd.u8x16.from_f32_bits(v: simd<f32, 4>) -> simd<u8, 16> = @intrinsic("simd_bitcast");
+/// Reads four bytes as each little-endian lane; no instruction is emitted.
+pub fn std.simd.u32x4.from_u8_bits(v: simd<u8, 16>) -> simd<u32, 4> = @intrinsic("simd_bitcast");
+/// Reinterprets the bits of each lane as signed; no instruction is emitted.
+pub fn std.simd.i8x16.from_u32_bits(v: simd<u32, 4>) -> simd<i8, 16> = @intrinsic("simd_bitcast");
+/// Reinterprets the little-endian bytes of `v`; no instruction is emitted.
+pub fn std.simd.i16x8.from_u32_bits(v: simd<u32, 4>) -> simd<i16, 8> = @intrinsic("simd_bitcast");
+/// Reinterprets the little-endian bytes of `v`; no instruction is emitted.
+pub fn std.simd.i8x16.from_i16_bits(v: simd<i16, 8>) -> simd<i8, 16> = @intrinsic("simd_bitcast");
 /// Packs lanes where `mask[i]` is `true` into the lowest output lanes preserving order,
 /// zero-filling the trailing lanes. Uses x86-64 `vpcompressb` when `avx512f`, `avx512bw`,
 /// `avx512vbmi2`, and `avx512vl` are enabled, else a portable fallback.
@@ -362,6 +378,18 @@ pub fn std.simd.u8x32.select(m: simd<bool, 32>, t: simd<u8, 32>, f: simd<u8, 32>
 /// 2^32 when added to `acc`). Uses x86-64 `vpdpbusd` when `avx512f`, `avx512vnni`, and `avx512vl`
 /// are enabled, else exact widening multiply-add.
 pub fn std.simd.u8x32.usdot(acc: simd<i32, 8>, a: simd<u8, 32>, b: simd<i8, 32>) -> simd<i32, 8> = @intrinsic("simd_usdot");
+/// Adjacent `u8 * i8` products added in pairs with signed saturation: lane `k` is
+/// `a[2 * k] * b[2 * k] + a[2 * k + 1] * b[2 * k + 1]` clamped to `i16`, lowering to `VPMADDUBSW` on
+/// x86 with SSSE3 or AVX2 and to exact widening multiplies plus one saturating add elsewhere.
+pub fn std.simd.u8x32.maddubs(a: simd<u8, 32>, b: simd<i8, 32>) -> simd<i16, 16> = @intrinsic("simd_maddubs");
+/// Reinterprets the little-endian bytes of `v`; no instruction is emitted.
+pub fn std.simd.u8x32.from_u32_bits(v: simd<u32, 8>) -> simd<u8, 32> = @intrinsic("simd_bitcast");
+/// Reinterprets the bits of each lane as signed; no instruction is emitted.
+pub fn std.simd.i8x32.from_u32_bits(v: simd<u32, 8>) -> simd<i8, 32> = @intrinsic("simd_bitcast");
+/// Reinterprets the little-endian bytes of `v`; no instruction is emitted.
+pub fn std.simd.i16x16.from_u32_bits(v: simd<u32, 8>) -> simd<i16, 16> = @intrinsic("simd_bitcast");
+/// Reinterprets the little-endian bytes of `v`; no instruction is emitted.
+pub fn std.simd.i8x32.from_i16_bits(v: simd<i16, 16>) -> simd<i8, 32> = @intrinsic("simd_bitcast");
 /// Packs lanes where `mask[i]` is `true` into the lowest output lanes preserving order,
 /// zero-filling the trailing lanes. Uses x86-64 `vpcompressb` when `avx512f`, `avx512bw`,
 /// `avx512vbmi2`, and `avx512vl` are enabled, else a portable fallback.
@@ -1097,6 +1125,8 @@ pub fn std.simd.f32x4.reduce_add(v: simd<f32, 4>) -> f32 = @intrinsic("simd_redu
 /// `vsqrtps` without a hand-written intrinsic for either.
 pub fn std.simd.f32x8.from_array(a: [f32; 8]) -> simd<f32, 8> = @intrinsic("simd_from_array");
 pub fn std.simd.f32x8.to_array(v: simd<f32, 8>) -> [f32; 8] = @intrinsic("simd_to_array");
+/// Reinterprets the bits of each lane; no instruction is emitted.
+pub fn std.simd.f32x8.from_u32_bits(v: simd<u32, 8>) -> simd<f32, 8> = @intrinsic("simd_bitcast");
 pub fn std.simd.f32x8.splat(x: f32) -> simd<f32, 8> = @intrinsic("simd_splat");
 /// Lane `i`. Traps `bounds_check` unless `i < 8`.
 pub fn std.simd.f32x8.lane(v: simd<f32, 8>, i: u64) -> f32 = @intrinsic("simd_lane");
