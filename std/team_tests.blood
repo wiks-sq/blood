@@ -92,3 +92,29 @@ test "tiles land in their own columns" {
         }
     }
 }
+
+test "chunks get scratch nobody else writes" {
+    provide { PoolTasks } {
+        let team = Team.new()
+        scope {
+            let helpers: Vec<Task<(), NoError>> = Vec.new()
+            for _ in 0..3 { helpers.push(fork { team.help() }) }
+            for (len, chunk, seats) in [(1u64, 8u64, 4u64), (1000, 7, 4), (640, 64, 1), (333, 10, 2)] {
+                let items: Vec<u64> = Vec.filled(len, 0)
+                let scratch: Vec<u64> = Vec.filled(seats * 100, 0)
+                for _ in 0..50 {
+                    for i in 0..len { items[i] = 0 }
+                    team.for_chunks_with_mut(mut items, chunk, mut scratch, 100) { c, mut desk =>
+                        for i in 0..100 { desk[i] = c }
+                        let sum: u64 = 0
+                        for i in 0..100 { sum += desk[i] }
+                        for i in 0..chunk { desk[i] = sum + 1 }
+                    }
+                    for i in 0..len { assert items[i] == i / chunk * 100 + 1 }
+                }
+            }
+            team.close()
+            for h in move helpers { Task.join_ok(move h) }
+        }
+    }
+}

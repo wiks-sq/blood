@@ -26,6 +26,9 @@
 /// reads the words of that same loop.
 namespace std.tasks
 
+/// A thread takes this share of the chunks that are left, and never more than `TEAM_RUN`.
+priv const TEAM_SPREAD: u64 = 32
+priv const TEAM_RUN: u64 = 8
 priv const TEAM_OPEN: u64 = 0x8000_0000
 priv const TEAM_INSIDE: u64 = 0x7fff_ffff
 priv const TEAM_LOOP: u64 = 0x1_0000_0000
@@ -147,13 +150,18 @@ pub fn Team.for_chunks_mut<T: std.Portable>(t: Team, mut items: [T], chunk_len: 
     t.next.value.store(0, .Relaxed)
     let parts = std.rt.rt_job_parts_fn(|| -> () {
         loop {
-            let i = std.rt.atomic_fetch_add_at<u64>(next_addr, 1, .Relaxed)
-            if i >= chunks { break }
-            let lo = i * chunk_len
-            let base: [T] = std.rt.cell_load_at<[T]>(whole_addr)
-            let sub = std.rt.SlicePin<T> { slice: base[lo..lo + std.num.min(chunk_len, n - lo)] }
-            let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
-            f(i, mut chunk)
+            // Runs of neighbouring chunks keep memory streaming; single ones at the end let threads finish together.
+            let ahead = std.rt.atomic_fetch_add_at<u64>(next_addr, 0, .Relaxed)
+            let run = if ahead < chunks { std.num.min(std.num.max((chunks - ahead) / TEAM_SPREAD, 1), TEAM_RUN) } else { 1 }
+            let first = std.rt.atomic_fetch_add_at<u64>(next_addr, run, .Relaxed)
+            if first >= chunks { break }
+            for i in first..std.num.min(first + run, chunks) {
+                let lo = i * chunk_len
+                let base: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+                let sub = std.rt.SlicePin<T> { slice: base[lo..lo + std.num.min(chunk_len, n - lo)] }
+                let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+                f(i, mut chunk)
+            }
         }
     })
     team_run_loop(t, parts)
@@ -206,6 +214,59 @@ pub fn Team.for_tiles_mut<T: std.Portable + std.Copy>(t: Team, mut items: [T], w
                 let line: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
                 for c in 0..cols { line[c] = part[c * stride + r] }
             }
+        }
+    })
+    if t.busy.swap(true, .Acquire) {
+        let code = std.rt.team_run(parts)
+        if code != 0 { std.rt.team_trap(code.to_u32()) }
+    } else {
+        team_run_loop(t, parts)
+    }
+    let _ = next.load(.Relaxed)
+    let _ = whole.slice.len
+    let _ = desk.slice.len
+    let _ = taken.load(.Relaxed)
+}
+
+/// [[Team.for_chunks_mut]] with scratch: `f(chunk_idx, mut desk)` gets `room` values of `scratch` that
+/// no other thread uses meanwhile, and leaves the chunk's values at the front of them, from where they
+/// are copied into `items`. The rest of `desk` keeps what the thread's previous chunk left.
+/// At most `scratch.len() / room` threads take part.
+/// Traps `requires_violation` when `chunk_len` is zero, or `room` or `scratch` cannot hold a chunk.
+@overflow(wrap)
+pub fn Team.for_chunks_with_mut<T: std.Portable + std.Copy>(t: Team, mut items: [T], chunk_len: u64, mut scratch: [T], room: u64, f: |u64, mut [T]| -> () from {}) {
+    par_check_chunk_len(chunk_len > 0 && room >= chunk_len && scratch.len() >= room)
+    let len = items.len()
+    if len == 0 { return }
+    let chunks = (len - 1) / chunk_len + 1
+    let seats = scratch.len() / room
+    let whole = std.rt.SlicePin<T> { slice: items }
+    let whole_addr = std.rt.slice_pin_addr<T>(whole)
+    let desk = std.rt.SlicePin<T> { slice: scratch }
+    let desk_addr = std.rt.slice_pin_addr<T>(desk)
+    let next = std.sync.Atomic.new(0u64)
+    let next_addr = std.rt.team_count_addr(next)
+    let taken = std.sync.Atomic.new(0u64)
+    let taken_addr = std.rt.team_count_addr(taken)
+    let parts = std.rt.rt_job_parts_fn(|| -> () {
+        // A thread joins a loop at most once, so a seat is its own for the whole loop.
+        let seat = std.rt.atomic_fetch_add_at<u64>(taken_addr, 1, .Relaxed)
+        if seat >= seats { return }
+        let all: [T] = std.rt.cell_load_at<[T]>(desk_addr)
+        let own = std.rt.SlicePin<T> { slice: all[seat * room..(seat + 1) * room] }
+        loop {
+            let i = std.rt.atomic_fetch_add_at<u64>(next_addr, 1, .Relaxed)
+            if i >= chunks { break }
+            let mine: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(own))
+            f(i, mut mine)
+            let part: [T] = std.rt.cell_load_at<[T]>(std.rt.slice_pin_addr<T>(own))
+            let lo = i * chunk_len
+            let count = std.num.min(chunk_len, len - lo)
+            let base: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+            // No other chunk covers these items.
+            let sub = std.rt.SlicePin<T> { slice: base[lo..lo + count] }
+            let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+            for k in 0..count { chunk[k] = part[k] }
         }
     })
     if t.busy.swap(true, .Acquire) {
